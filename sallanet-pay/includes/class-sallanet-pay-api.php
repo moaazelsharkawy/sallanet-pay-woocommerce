@@ -9,7 +9,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Sallanet_Pay_API {
 
-	const DEFAULT_BASE = 'https://iagohfijczwnuihedsml.supabase.co/functions/v1';
+	// The site's own API address. It accepts the extapi- names below and forwards them to the
+	// payment backend. A custom "API base URL" setting still wins (old backend address included).
+	const DEFAULT_BASE = 'https://mall.salla-shop.com/api/pay/v1';
 
 	/** @var string */
 	private $base;
