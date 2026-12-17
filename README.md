@@ -83,6 +83,8 @@ The coin amount is saved on the order and refunds use the same rate.
 | Refund button | `extapi-refund` |
 | Order completed (optional) | `extapi-confirm` |
 
+All calls go to `https://mall.salla-shop.com/api/pay/v1` by default (from 0.5.1). Older versions called the payment backend address directly, which still works.
+
 ## Development
 
 `tests/` holds a fake API (`mock_api.php`) and a wp-cli test script (`plugin_test.php`, 32 checks). See `tests/README.md`.
