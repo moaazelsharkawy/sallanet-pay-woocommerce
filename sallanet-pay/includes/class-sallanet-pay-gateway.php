@@ -18,6 +18,12 @@ class Sallanet_Pay_Gateway extends WC_Payment_Gateway {
 	const META_AMOUNT   = '_sallanet_coin_amount';
 	const META_CURRENCY = '_sallanet_coin_currency';
 	const META_REFUNDED = '_sallanet_coin_refunded';
+	// One row for each checkout opened for the order: the transaction id alone, for the search.
+	const META_TX_REF   = '_sallanet_tx_ref';
+	// The same checkouts with what each one was opened for: id => amount, currency, total, store_currency.
+	const META_PAYMENTS = '_sallanet_payments';
+	// The transaction that paid the order.
+	const META_SETTLED  = '_sallanet_settled_tx';
 
 	public function __construct() {
 		$this->id                 = self::ID;
@@ -44,7 +50,7 @@ class Sallanet_Pay_Gateway extends WC_Payment_Gateway {
 	}
 
 	public function init_form_fields() {
-		$this->form_fields = array(
+		$fields = array(
 			'section_connect'  => array(
 				'title'       => __( 'Connect your account', 'sallanet-pay' ),
 				'type'        => 'title',
@@ -169,6 +175,35 @@ class Sallanet_Pay_Gateway extends WC_Payment_Gateway {
 				'default'     => '',
 			),
 		);
+		$this->form_fields = $this->hide_admin_fields( $fields );
+	}
+
+	// Asked again here: the list may have been built before the user was known.
+	public function get_form_fields() {
+		return $this->hide_admin_fields( parent::get_form_fields() );
+	}
+
+	/**
+	 * Takes the administrator fields out for everyone else. The settings page and the WooCommerce REST
+	 * API both build from this list, so neither shows nor saves them. The stored values stay as they are.
+	 */
+	private function hide_admin_fields( $fields ) {
+		if ( ! did_action( 'init' ) || current_user_can( 'manage_options' ) ) {
+			return $fields;
+		}
+		$out = array();
+		foreach ( $fields as $key => $field ) {
+			if ( in_array( $key, self::ADMIN_ONLY, true ) ) {
+				$out[ 'locked_' . $key ] = array(
+					'title'       => $field['title'],
+					'type'        => 'title',
+					'description' => __( 'Only site administrators can see or change this.', 'sallanet-pay' ),
+				);
+			} else {
+				$out[ $key ] = $field;
+			}
+		}
+		return $out;
 	}
 
 	/**
@@ -278,24 +313,7 @@ class Sallanet_Pay_Gateway extends WC_Payment_Gateway {
 	/**
 	 * Keys only administrators may see or change (shop managers cannot).
 	 */
-	const ADMIN_ONLY = array( 'api_key', 'webhook_secret', 'app_id', 'domain_token', 'api_base', 'webhook_url', 'test_connection' );
-
-	public function get_form_fields() {
-		$fields = parent::get_form_fields();
-		if ( is_admin() && did_action( 'init' ) && ! current_user_can( 'manage_options' ) ) {
-			foreach ( self::ADMIN_ONLY as $key ) {
-				if ( isset( $fields[ $key ] ) ) {
-					// 'title' fields are display only and are never saved, so the stored value stays.
-					$fields[ $key ] = array(
-						'title'       => $fields[ $key ]['title'],
-						'type'        => 'title',
-						'description' => __( 'Only site administrators can see or change this.', 'sallanet-pay' ),
-					);
-				}
-			}
-		}
-		return $fields;
-	}
+	const ADMIN_ONLY = array( 'api_key', 'webhook_secret', 'app_id', 'domain_token', 'api_base', 'webhook_url', 'test_connection', 'release_on_complete' );
 
 	/**
 	 * Saved title or description, translated when it is still the English default.
@@ -576,6 +594,18 @@ class Sallanet_Pay_Gateway extends WC_Payment_Gateway {
 			return array( 'result' => 'failure' );
 		}
 
+		// Paying again: the last checkout may be paid already and its message lost.
+		if ( '' !== (string) $order->get_meta( self::META_TX ) ) {
+			$this->check_payment( $order_id, (string) $order->get_meta( self::META_TX ), 'pay again' );
+			$order = wc_get_order( $order_id );
+			if ( '' !== self::settled_tx( $order ) ) {
+				return array(
+					'result'   => 'success',
+					'redirect' => $this->get_return_url( $order ),
+				);
+			}
+		}
+
 		$coins = $this->to_coin( $order->get_total(), $order->get_currency() );
 		if ( $coins <= 0 ) {
 			wc_add_notice( __( 'This payment method cannot price this order right now. Please try again or choose another method.', 'sallanet-pay' ), 'error' );
@@ -608,6 +638,15 @@ class Sallanet_Pay_Gateway extends WC_Payment_Gateway {
 		$order->update_meta_data( self::META_AMOUNT, wc_format_decimal( $coins, 7 ) );
 		$order->update_meta_data( self::META_CURRENCY, $this->coin() );
 		$order->update_meta_data( self::META_REFUNDED, '0' );
+		$payments           = self::payments( $order );
+		$payments[ $tx_id ] = array(
+			'amount'         => wc_format_decimal( $coins, 7 ),
+			'currency'       => $this->coin(),
+			'total'          => (string) $order->get_total(),
+			'store_currency' => $order->get_currency(),
+		);
+		$order->update_meta_data( self::META_PAYMENTS, $payments );
+		$order->add_meta_data( self::META_TX_REF, $tx_id, false );
 		$order->set_transaction_id( $tx_id );
 		$order->update_status(
 			'pending',
@@ -620,6 +659,8 @@ class Sallanet_Pay_Gateway extends WC_Payment_Gateway {
 			)
 		);
 		$order->save();
+		// The link lives 5 minutes. After that ask once, in case no message arrived and the buyer never came back.
+		wp_schedule_single_event( time() + 7 * MINUTE_IN_SECONDS, self::RECHECK, array( (int) $order->get_id(), $tx_id, 1 ) );
 
 		return array(
 			'result'   => 'success',
@@ -627,27 +668,99 @@ class Sallanet_Pay_Gateway extends WC_Payment_Gateway {
 		);
 	}
 
+	const RECHECK = 'sallanet_pay_recheck';
+
+	/**
+	 * Every checkout opened for the order.
+	 */
+	private static function payments( $order ) {
+		$payments = $order->get_meta( self::META_PAYMENTS );
+		return is_array( $payments ) ? $payments : array();
+	}
+
+	/**
+	 * What a transaction was opened for, or null when it is not a transaction of this order.
+	 */
+	public static function payment_of( $order, $tx_id ) {
+		$payments = self::payments( $order );
+		if ( isset( $payments[ $tx_id ] ) ) {
+			return $payments[ $tx_id ];
+		}
+		// An order from a version before 0.6.0 keeps one checkout and no total.
+		if ( '' !== (string) $tx_id && (string) $order->get_meta( self::META_TX ) === (string) $tx_id ) {
+			return array(
+				'amount'   => $order->get_meta( self::META_AMOUNT ),
+				'currency' => (string) $order->get_meta( self::META_CURRENCY ),
+			);
+		}
+		return null;
+	}
+
+	/**
+	 * The transaction that paid the order, or ''.
+	 */
+	public static function settled_tx( $order ) {
+		$settled = (string) $order->get_meta( self::META_SETTLED );
+		// Paid before 0.6.0, when the paying transaction was not kept.
+		if ( '' === $settled && $order->is_paid() && $order->get_payment_method() === self::ID ) {
+			$settled = (string) $order->get_meta( self::META_TX );
+		}
+		return $settled;
+	}
+
+	/**
+	 * Runs $work with a fresh copy of the order, one at a time for each order. The webhook and the
+	 * buyer's return page often arrive in the same second.
+	 */
+	public static function with_lock( $order_id, $work ) {
+		global $wpdb;
+		$name   = substr( $wpdb->prefix . 'sallanet_pay_' . (int) $order_id, -64 );
+		$hidden = $wpdb->suppress_errors( true );
+		$wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 5)', $name ) );
+		$wpdb->suppress_errors( $hidden );
+		try {
+			return $work( wc_get_order( $order_id ) );
+		} finally {
+			$hidden = $wpdb->suppress_errors( true );
+			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $name ) );
+			$wpdb->suppress_errors( $hidden );
+		}
+	}
+
 	/**
 	 * Marks the order paid if the transaction is paid and matches the order.
-	 * Safe to call many times (webhook, return page).
+	 * Safe to call many times (webhook, return page, later check).
 	 */
 	public static function settle_order( $order, $tx_id, $status, $amount, $currency, $source ) {
-		if ( ! $order || $order->get_payment_method() !== self::ID ) {
+		$pay = $order ? self::payment_of( $order, $tx_id ) : null;
+		if ( ! $pay || ! in_array( (string) $status, self::PAID_STATUSES, true ) ) {
 			return false;
 		}
-		if ( (string) $order->get_meta( self::META_TX ) !== (string) $tx_id ) {
-			return false;
+		$settled = self::settled_tx( $order );
+		if ( $settled === (string) $tx_id ) {
+			return true;
 		}
-		if ( ! in_array( (string) $status, self::PAID_STATUSES, true ) ) {
-			return false;
-		}
-		$expected = (float) $order->get_meta( self::META_AMOUNT );
-		if ( abs( (float) $amount - $expected ) > 1e-6 || strtolower( (string) $currency ) !== (string) $order->get_meta( self::META_CURRENCY ) ) {
+		if ( abs( (float) $amount - (float) $pay['amount'] ) > 1e-6 || strtolower( (string) $currency ) !== (string) $pay['currency'] ) {
 			$order->add_order_note( 'sallanet Pay: paid amount does not match the order. Not marked as paid (' . esc_html( $source ) . ').' );
 			return false;
 		}
-		if ( $order->is_paid() ) {
-			return true;
+		if ( '' !== $settled || $order->is_paid() ) {
+			$extra = (array) $order->get_meta( '_sallanet_extra_tx' );
+			if ( ! in_array( $tx_id, $extra, true ) ) {
+				$extra[] = $tx_id;
+				$order->update_meta_data( '_sallanet_extra_tx', $extra );
+				$order->add_order_note(
+					sprintf(
+						/* translators: 1: amount, 2: coin, 3: transaction id */
+						__( 'sallanet Pay: the buyer paid again, %1$s %2$s, for an order that is already paid. Refund transaction %3$s from your sallanet Pay dashboard.', 'sallanet-pay' ),
+						wc_format_decimal( $amount, 7 ),
+						strtoupper( (string) $currency ),
+						$tx_id
+					)
+				);
+				$order->save();
+			}
+			return false;
 		}
 		// A refunded order is never reopened by a payment message. A cancelled order that the
 		// live status shows as paid is still settled, so a late payment is not lost.
@@ -664,7 +777,55 @@ class Sallanet_Pay_Gateway extends WC_Payment_Gateway {
 				$source
 			)
 		);
+		// The buyer may have opened a newer checkout or picked another method before paying this one.
+		$order->set_payment_method( self::ID );
+		$order->set_transaction_id( $tx_id );
+		$order->update_meta_data( self::META_TX, $tx_id );
+		$order->update_meta_data( self::META_AMOUNT, $pay['amount'] );
+		$order->update_meta_data( self::META_CURRENCY, $pay['currency'] );
+		$order->update_meta_data( self::META_SETTLED, $tx_id );
+
+		$changed = isset( $pay['total'] ) && ( abs( (float) $order->get_total() - (float) $pay['total'] ) > self::total_step() || $order->get_currency() !== $pay['store_currency'] );
+		if ( $changed ) {
+			$order->update_status(
+				'on-hold',
+				sprintf(
+					/* translators: 1: total when the payment page opened, 2: total now */
+					__( 'sallanet Pay: the order total was %1$s when the payment page opened and is %2$s now. Check the order before you ship it.', 'sallanet-pay' ),
+					$pay['total'] . ' ' . $pay['store_currency'],
+					$order->get_total() . ' ' . $order->get_currency()
+				)
+			);
+			return true;
+		}
 		$order->payment_complete( $tx_id );
+		return true;
+	}
+
+	/**
+	 * Less than half of the smallest amount the store writes.
+	 */
+	private static function total_step() {
+		return 0.49 * pow( 10, -1 * max( 2, (int) wc_get_price_decimals() ) );
+	}
+
+	/**
+	 * Asks sallanet Pay about one transaction and settles the order. False when there was no answer.
+	 */
+	public function check_payment( $order_id, $tx_id, $source ) {
+		$result = $this->api()->transaction_status( $tx_id );
+		if ( ! $result['ok'] || empty( $result['data']['transaction'] ) ) {
+			return false;
+		}
+		$tx = $result['data']['transaction'];
+		if ( in_array( (string) ( $tx['status'] ?? '' ), self::PAID_STATUSES, true ) ) {
+			self::with_lock(
+				$order_id,
+				function ( $order ) use ( $tx, $tx_id, $source ) {
+					self::settle_order( $order, $tx_id, $tx['status'], $tx['amount'] ?? 0, $tx['currency'] ?? '', $source );
+				}
+			);
+		}
 		return true;
 	}
 
@@ -673,19 +834,38 @@ class Sallanet_Pay_Gateway extends WC_Payment_Gateway {
 	 */
 	public function verify_on_return( $order_id ) {
 		$order = wc_get_order( $order_id );
-		if ( ! $order || $order->is_paid() ) {
+		$tx_id = $order ? (string) $order->get_meta( self::META_TX ) : '';
+		if ( '' === $tx_id || $order->is_paid() || '' !== self::settled_tx( $order ) ) {
 			return;
 		}
-		$tx_id = (string) $order->get_meta( self::META_TX );
-		if ( '' === $tx_id ) {
+		// One question every 5 seconds: a page reloaded again and again does not use up the store's request limit.
+		$wait = 'sallanet_pay_ask_' . (int) $order_id;
+		if ( get_transient( $wait ) ) {
 			return;
 		}
-		$result = $this->api()->transaction_status( $tx_id );
-		if ( ! $result['ok'] || empty( $result['data']['transaction'] ) ) {
+		set_transient( $wait, 1, 5 );
+		$this->check_payment( $order_id, $tx_id, 'return page' );
+	}
+
+	/**
+	 * The gateway WooCommerce already made, so its hooks are not added twice.
+	 */
+	public static function instance() {
+		$gateways = WC()->payment_gateways() ? WC()->payment_gateways()->payment_gateways() : array();
+		return isset( $gateways[ self::ID ] ) ? $gateways[ self::ID ] : new self();
+	}
+
+	/**
+	 * The check after the link ended, up to 3 times while sallanet Pay gives no answer.
+	 */
+	public static function recheck( $order_id, $tx_id, $try = 1 ) {
+		$order = wc_get_order( $order_id );
+		if ( ! $order || ! self::payment_of( $order, $tx_id ) || self::settled_tx( $order ) === (string) $tx_id ) {
 			return;
 		}
-		$tx = $result['data']['transaction'];
-		self::settle_order( $order, $tx_id, $tx['status'] ?? '', $tx['amount'] ?? 0, $tx['currency'] ?? '', 'return page' );
+		if ( ! self::instance()->check_payment( $order_id, $tx_id, 'later check' ) && $try < 3 ) {
+			wp_schedule_single_event( time() + 15 * MINUTE_IN_SECONDS, self::RECHECK, array( (int) $order_id, (string) $tx_id, $try + 1 ) );
+		}
 	}
 
 	public function maybe_release_on_complete( $order_id ) {
@@ -711,7 +891,8 @@ class Sallanet_Pay_Gateway extends WC_Payment_Gateway {
 	}
 
 	public function can_refund_order( $order ) {
-		return $order && '' !== (string) $order->get_meta( self::META_TX ) && $order->is_paid() && parent::can_refund_order( $order );
+		return $order && '' !== (string) $order->get_meta( self::META_TX )
+			&& ( $order->is_paid() || '' !== self::settled_tx( $order ) ) && parent::can_refund_order( $order );
 	}
 
 	public function process_refund( $order_id, $amount = null, $reason = '' ) {
@@ -736,7 +917,7 @@ class Sallanet_Pay_Gateway extends WC_Payment_Gateway {
 		}
 
 		// Refund in coins at the rate the buyer paid.
-		$is_full    = abs( $amount - $total ) < 0.005;
+		$is_full    = abs( $amount - $total ) < self::total_step();
 		$coin_value = $is_full ? $coins : min( $coins, floor( $coins * ( $amount / $total ) * 1e7 + 1e-6 ) / 1e7 );
 		if ( $coin_value <= 0 ) {
 			return new WP_Error( 'sallanet_refund', __( 'Refund amount is too small.', 'sallanet-pay' ) );

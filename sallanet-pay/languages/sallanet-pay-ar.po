@@ -133,6 +133,9 @@ msgstr "رابط API الاساسي"
 msgid "Leave empty unless told otherwise."
 msgstr "اتركه فارغا الا اذا طلب منك غير ذلك."
 
+msgid "Only site administrators can see or change this."
+msgstr "مدير الموقع فقط يمكنه رؤية وتغيير هذا الحقل."
+
 msgid "Save the API key"
 msgstr "احفظ مفتاح API"
 
@@ -168,9 +171,6 @@ msgstr "تم %1$d من %2$d خطوات"
 
 msgid "All set. Buyers can pay with sallanet Pay."
 msgstr "كل شيء جاهز. المشترون يمكنهم الدفع بسلة باي."
-
-msgid "Only site administrators can see or change this."
-msgstr "مدير الموقع فقط يمكنه رؤية وتغيير هذا الحقل."
 
 msgid "Your payment is protected in escrow until you receive your order."
 msgstr "مبلغك محمي في الضمان حتى تستلم طلبك."
@@ -238,8 +238,14 @@ msgstr "تعذر بدء الدفع. حاول مرة اخرى بعد قليل."
 msgid "sallanet Pay checkout created for %1$s %2$s (transaction %3$s). Waiting for payment."
 msgstr "سلة باي تم انشاء جلسة دفع بمبلغ %1$s %2$s برقم عملية %3$s. في انتظار الدفع."
 
+msgid "sallanet Pay: the buyer paid again, %1$s %2$s, for an order that is already paid. Refund transaction %3$s from your sallanet Pay dashboard."
+msgstr "سلة باي المشتري دفع مرة ثانية %1$s %2$s لطلب مدفوع من قبل. رد العملية %3$s من لوحة سلة باي."
+
 msgid "sallanet Pay: payment of %1$s %2$s received and held in escrow (%3$s)."
 msgstr "سلة باي تم استلام %1$s %2$s والمبلغ في الضمان عن طريق %3$s."
+
+msgid "sallanet Pay: the order total was %1$s when the payment page opened and is %2$s now. Check the order before you ship it."
+msgstr "سلة باي اجمالي الطلب كان %1$s وقت فتح صفحة الدفع واصبح %2$s. راجع الطلب قبل الشحن."
 
 msgid "sallanet Pay: escrow released to your balance."
 msgstr "سلة باي تم تحرير المبلغ من الضمان الى رصيدك."

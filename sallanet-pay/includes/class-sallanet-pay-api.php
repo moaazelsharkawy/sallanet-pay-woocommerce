@@ -22,7 +22,11 @@ class Sallanet_Pay_API {
 	public function __construct( $api_key, $base = '' ) {
 		$this->api_key = trim( (string) $api_key );
 		$base          = trim( (string) $base );
-		$this->base    = untrailingslashit( '' !== $base ? $base : self::DEFAULT_BASE );
+		// The key travels in every request, so the address is always https (a local test server aside).
+		if ( '' !== $base && ! preg_match( '#^http://(localhost|127\.0\.0\.1)(:|/|$)#i', $base ) ) {
+			$base = 'https://' . preg_replace( '#^[a-z]+://#i', '', $base );
+		}
+		$this->base = untrailingslashit( '' !== $base ? $base : self::DEFAULT_BASE );
 	}
 
 	/**
@@ -30,9 +34,10 @@ class Sallanet_Pay_API {
 	 */
 	private function request( $method, $path, $body = null ) {
 		$args = array(
-			'method'  => $method,
-			'timeout' => 20,
-			'headers' => array(
+			'method'      => $method,
+			'timeout'     => 20,
+			'redirection' => 0, // The key is never forwarded to another address.
+			'headers'     => array(
 				'X-API-Key'    => $this->api_key,
 				'Content-Type' => 'application/json',
 				'Accept'       => 'application/json',

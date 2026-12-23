@@ -27,9 +27,8 @@ jobs:
           zip -qr "sallanet-pay-woocommerce-${{ steps.v.outputs.version }}.zip" sallanet-pay
           unzip -l "sallanet-pay-woocommerce-${{ steps.v.outputs.version }}.zip" | awk 'NR>3 {print $4}' | grep -v '^sallanet-pay/' | grep -v '^$' && exit 1 || true
       - name: Publish release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ steps.v.outputs.version }}
-          name: sallanet Pay for WooCommerce ${{ steps.v.outputs.version }}
-          files: sallanet-pay-woocommerce-${{ steps.v.outputs.version }}.zip
-          generate_release_notes: true
+        # The GitHub tool of the runner itself, so no outside action can touch the zip that stores install.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.v.outputs.version }}
+        run: gh release create "v$V" "sallanet-pay-woocommerce-$V.zip" --target "$GITHUB_SHA" --title "sallanet Pay for WooCommerce $V" --generate-notes
