@@ -31,11 +31,6 @@ class Sallanet_Pay_Webhook {
 		);
 	}
 
-	private static function gateway() {
-		$gateways = WC()->payment_gateways() ? WC()->payment_gateways()->payment_gateways() : array();
-		return isset( $gateways[ Sallanet_Pay_Gateway::ID ] ) ? $gateways[ Sallanet_Pay_Gateway::ID ] : new Sallanet_Pay_Gateway();
-	}
-
 	public static function verify_signature( $raw, $signature, $secret ) {
 		$secret    = trim( (string) $secret );
 		$signature = strtolower( trim( (string) $signature ) );
@@ -45,20 +40,29 @@ class Sallanet_Pay_Webhook {
 		return hash_equals( hash_hmac( 'sha256', (string) $raw, $secret ), $signature );
 	}
 
+	/**
+	 * The order this transaction was opened for, also when the buyer opened a newer checkout or
+	 * picked another payment method after it.
+	 */
 	private static function find_order( $tx_id ) {
-		$orders = wc_get_orders(
-			array(
-				'limit'          => 1,
-				'payment_method' => Sallanet_Pay_Gateway::ID,
-				'meta_key'       => Sallanet_Pay_Gateway::META_TX, // phpcs:ignore WordPress.DB.SlowDBQuery
-				'meta_value'     => $tx_id, // phpcs:ignore WordPress.DB.SlowDBQuery
-			)
-		);
-		return $orders ? $orders[0] : null;
+		foreach ( array( Sallanet_Pay_Gateway::META_TX_REF, Sallanet_Pay_Gateway::META_TX ) as $key ) {
+			$orders = wc_get_orders(
+				array(
+					'limit'      => 1,
+					'meta_key'   => $key, // phpcs:ignore WordPress.DB.SlowDBQuery
+					'meta_value' => $tx_id, // phpcs:ignore WordPress.DB.SlowDBQuery
+				)
+			);
+			// The search result is checked again: only an order that holds this transaction is touched.
+			if ( $orders && Sallanet_Pay_Gateway::payment_of( $orders[0], $tx_id ) ) {
+				return $orders[0];
+			}
+		}
+		return null;
 	}
 
 	public static function handle( WP_REST_Request $request ) {
-		$gateway   = self::gateway();
+		$gateway   = Sallanet_Pay_Gateway::instance();
 		$raw       = $request->get_body();
 		$signature = $request->get_header( 'x_salla_signature' );
 		if ( ! $signature ) {
@@ -89,6 +93,15 @@ class Sallanet_Pay_Webhook {
 			return new WP_REST_Response( array( 'ok' => true, 'ignored' => 'unknown transaction' ), 200 );
 		}
 
+		return Sallanet_Pay_Gateway::with_lock(
+			$order->get_id(),
+			function ( $order ) use ( $gateway, $payload, $event, $tx_id ) {
+				return self::apply( $gateway, $order, $payload, $event, $tx_id );
+			}
+		);
+	}
+
+	private static function apply( $gateway, $order, $payload, $event, $tx_id ) {
 		// Idempotency: skip deliveries already handled.
 		$delivery = sanitize_text_field( (string) ( $payload['delivery_id'] ?? '' ) );
 		$seen     = (array) $order->get_meta( '_sallanet_deliveries' );
@@ -98,22 +111,31 @@ class Sallanet_Pay_Webhook {
 
 		$amount   = $payload['amount'] ?? 0;
 		$currency = (string) ( $payload['currency'] ?? '' );
-		$status   = (string) ( $payload['status'] ?? '' );
+
+		// The message only says that something changed. What changed is read from sallanet Pay itself.
+		$live = $gateway->api()->transaction_status( $tx_id );
+		if ( ! $live['ok'] || empty( $live['data']['transaction'] ) ) {
+			// Not recorded as handled, so the sender tries again.
+			return new WP_REST_Response( array( 'error' => 'could not check the transaction' ), 503 );
+		}
+		$tx          = $live['data']['transaction'];
+		$live_status = (string) ( $tx['status'] ?? '' );
+		$pay         = Sallanet_Pay_Gateway::payment_of( $order, $tx_id );
 
 		switch ( $event ) {
 			case 'payment.success':
-				// Mark paid only on the live status from sallanet, never on the body alone.
-				$live = $gateway->api()->transaction_status( $tx_id );
-				if ( $live['ok'] && ! empty( $live['data']['transaction'] ) ) {
-					$tx = $live['data']['transaction'];
-					Sallanet_Pay_Gateway::settle_order( $order, $tx_id, $tx['status'] ?? '', $tx['amount'] ?? 0, $tx['currency'] ?? '', 'webhook' );
+			case 'payment.confirmed':
+				Sallanet_Pay_Gateway::settle_order( $order, $tx_id, $live_status, $tx['amount'] ?? 0, $tx['currency'] ?? '', 'webhook' );
+				if ( 'payment.confirmed' === $event && in_array( $live_status, array( 'confirmed', 'completed' ), true ) ) {
+					$order->add_order_note( __( 'sallanet Pay: escrow released to your balance.', 'sallanet-pay' ) );
 				}
 				break;
-			case 'payment.confirmed':
-				Sallanet_Pay_Gateway::settle_order( $order, $tx_id, 'confirmed', $order->get_meta( Sallanet_Pay_Gateway::META_AMOUNT ), $order->get_meta( Sallanet_Pay_Gateway::META_CURRENCY ), 'webhook' );
-				$order->add_order_note( __( 'sallanet Pay: escrow released to your balance.', 'sallanet-pay' ) );
-				break;
 			case 'payment.refunded':
+				$whole = 'refunded' === $live_status;
+				// After a part refund the transaction keeps the rest as its amount.
+				if ( ! $whole && (float) ( $tx['amount'] ?? 0 ) > (float) $pay['amount'] - 1e-7 ) {
+					break;
+				}
 				$order->add_order_note(
 					sprintf(
 						/* translators: 1: amount, 2: coin */
@@ -123,8 +145,7 @@ class Sallanet_Pay_Webhook {
 					)
 				);
 				// Refund made outside WooCommerce (sallanet dashboard or dispute): mark the order refunded.
-				$full = abs( (float) $amount - (float) $order->get_meta( Sallanet_Pay_Gateway::META_AMOUNT ) ) < 1e-6;
-				if ( 'refunded' === $status && $full && ! $order->get_refunds() && ! $order->has_status( 'refunded' ) ) {
+				if ( $whole && Sallanet_Pay_Gateway::settled_tx( $order ) === $tx_id && ! $order->get_refunds() && ! $order->has_status( 'refunded' ) ) {
 					$order->update_status( 'refunded', __( 'Refunded from sallanet Pay.', 'sallanet-pay' ) );
 				}
 				break;

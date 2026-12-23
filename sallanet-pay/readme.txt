@@ -4,7 +4,7 @@ Tested up to: 6.8
 Requires PHP: 7.4
 WC requires at least: 8.0
 WC tested up to: 10.3
-Stable tag: 0.5.1
+Stable tag: 0.6.0
 License: GPLv2 or later
 
 Accept Pi and ST in WooCommerce through the sallanet Pay hosted checkout.
@@ -31,3 +31,14 @@ Works with the classic checkout and the block checkout, and with HPOS.
    * Fixed rate for any other currency (for example 1 Pi = 50 EGP).
 
 The webhook needs a public https address. On a local test site only the return page check runs.
+
+== Changelog ==
+
+= 0.6.0 =
+* Security: a shop manager could read and change the API key and the webhook secret through the WooCommerce REST API. Now only administrators can. If your store has shop managers, make a new API key and webhook secret in your sallanet Pay dashboard after the update.
+* The status of an order now always comes from sallanet Pay itself, for confirmed and refunded messages too.
+* If the order total changed after the payment page opened, the order goes on hold with a note.
+* A payment is no longer lost when the buyer opened two payment pages, picked another method first, or when sallanet Pay did not answer in the moment the message arrived.
+* A second payment for a paid order is written in the order notes, so you can refund it.
+* Small refunds in Pi or ST are sent with their own amount.
+* The API key is sent over https only and never forwarded to another address.

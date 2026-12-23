@@ -11,6 +11,8 @@ Accept **Pi** and **ST** payments in your WooCommerce store through the sallanet
 - Hosted checkout: the buyer pays on the secure sallanet Pay page, then returns to your store.
 - Built-in success and cancel pages: success returns to the WooCommerce "Order received" page, cancel returns to the cart. Nothing to create in WordPress.
 - Order status updates from the return page check and from a signed webhook (HMAC-SHA256), with duplicate protection.
+- An order is marked paid only on the answer of sallanet Pay itself, never on a message alone. If the order total changed after the payment page opened, the order goes on hold for you to check.
+- If no message arrives and the buyer never comes back, the plugin asks once more by itself 7 minutes after the checkout.
 - Refunds from the WooCommerce Refund button (one refund per order, full or partial, at the coin rate the buyer paid).
 - Escrow: money is held until the buyer confirms or the hold period ends. Verified digital stores can release it when an order is marked Completed.
 - Pricing: store currency in Pi or ST (added by the plugin), USD with live Pi price, or a fixed rate for any currency.
@@ -52,10 +54,10 @@ WooCommerce → Settings → Payments → **sallanet Pay**. A **Setup progress**
 | Price conversion | How the order total becomes coins (see below). |
 | Fixed rates | How many units of a currency equal 1 coin, one per line, for example `EGP=50` and `USD=1.5`. A number alone applies to the store currency. |
 | Current rates | Shows the rates in use and what 100 of your store currency costs in coins. |
-| Instant settlement | Releases escrow when an order is marked Completed. Only for verified digital stores with instant settlement enabled by sallanet. Leave it off otherwise. |
+| Instant settlement | Releases escrow when an order is marked Completed. Only for verified digital stores with instant settlement enabled by sallanet. Leave it off otherwise. **Administrators only.** |
 | API base URL | Leave empty. |
 
-Shop managers can use the payment method and change the other settings, but cannot see or change the API key, App ID, webhook secret or API base URL.
+Shop managers can use the payment method and change the other settings, but cannot see or change the API key, App ID, webhook secret, instant settlement or API base URL, in the settings page or through the WooCommerce REST API (from 0.6.0).
 
 ### Price conversion
 
@@ -87,7 +89,7 @@ All calls go to `https://mall.salla-shop.com/api/pay/v1` by default (from 0.5.1)
 
 ## Development
 
-`tests/` holds a fake API (`mock_api.php`) and a wp-cli test script (`plugin_test.php`, 32 checks). See `tests/README.md`.
+`tests/` holds a fake API (`mock_api.php`) and a wp-cli test script (`plugin_test.php`, 61 checks). See `tests/README.md`.
 
 To publish a release, bump `Version:` in `sallanet-pay/sallanet-pay.php` and run the **Release** workflow (or push a `v*` tag). It builds the zip and attaches it to a GitHub release.
 
@@ -108,12 +110,13 @@ GPL-2.0-or-later. See [LICENSE](LICENSE).
 1. المشتري يدفع في صفحة سلة باي الامنة ثم يرجع للمتجر.
 2. صفحة النجاح وصفحة الالغاء مدمجة في الاضافة. النجاح يرجع لصفحة تم استلام الطلب والالغاء يرجع للسلة. مش محتاج تعمل اي صفحة في ووردبريس.
 3. حالة الطلب تتحدث تلقائيا عند رجوع المشتري ومن خلال ويب هوك موقع ومحمي من التكرار.
-4. الاسترداد من زرار الاسترداد في WooCommerce. مسموح باسترداد واحد لكل طلب كامل او جزئي بنفس سعر العملة وقت الدفع.
-5. المبلغ يفضل في الضمان لحد ما المشتري يأكد الاستلام او تخلص مدة الضمان. المتاجر الرقمية الموثقة تقدر تحرر المبلغ لما الطلب يبقى مكتمل.
-6. التسعير بعملة المتجر Pi او ST او بالدولار مع سعر Pi لحظي او بسعر ثابت لاي عملة.
-7. تشتغل مع صفحة الدفع القديمة والجديدة في WooCommerce.
-8. الترجمة العربية مدمجة وبتظهر لوحدها لو لغة الموقع عربي.
-9. بطاقة الدفع فيها لوجو سلة باي والمبلغ التقريبي بالعملة وسطر ان المبلغ محمي بالضمان.
+4. الطلب بيتسجل مدفوع من رد سلة باي نفسها مش من الرسالة لوحدها. ولو اجمالي الطلب اتغير بعد فتح صفحة الدفع الطلب بيتوقف لحد ما تراجعه.
+5. الاسترداد من زرار الاسترداد في WooCommerce. مسموح باسترداد واحد لكل طلب كامل او جزئي بنفس سعر العملة وقت الدفع.
+6. المبلغ يفضل في الضمان لحد ما المشتري يأكد الاستلام او تخلص مدة الضمان. المتاجر الرقمية الموثقة تقدر تحرر المبلغ لما الطلب يبقى مكتمل.
+7. التسعير بعملة المتجر Pi او ST او بالدولار مع سعر Pi لحظي او بسعر ثابت لاي عملة.
+8. تشتغل مع صفحة الدفع القديمة والجديدة في WooCommerce.
+9. الترجمة العربية مدمجة وبتظهر لوحدها لو لغة الموقع عربي.
+10. بطاقة الدفع فيها لوجو سلة باي والمبلغ التقريبي بالعملة وسطر ان المبلغ محمي بالضمان.
 
 **المتطلبات**
 
@@ -147,10 +150,10 @@ GPL-2.0-or-later. See [LICENSE](LICENSE).
 9. **Price conversion** طريقة تحويل اجمالي الطلب لعملة. الشرح تحت.
 10. **Fixed rates** كام وحدة من العملة تساوي عملة واحدة. كل عملة في سطر زي EGP=50 و USD=1.5. ولو كتبت رقم لوحده بيتطبق على عملة المتجر.
 11. **Current rates** بيوريك الاسعار المستخدمة و 100 من عملة متجرك تساوي كام عملة.
-12. **Instant settlement** بيحرر المبلغ من الضمان لما الطلب يبقى مكتمل. للمتاجر الرقمية الموثقة اللي سلة باي فعلت لها التحرير الفوري بس. غير كده سيبه مقفول.
+12. **Instant settlement** بيحرر المبلغ من الضمان لما الطلب يبقى مكتمل. للمتاجر الرقمية الموثقة اللي سلة باي فعلت لها التحرير الفوري بس. غير كده سيبه مقفول. للمدير فقط.
 13. **API base URL** سيبه فاضي.
 
-مدير المتجر يقدر يستخدم طريقة الدفع ويغير باقي الاعدادات. لكن مش هيشوف ولا هيغير المفتاح ومعرف التطبيق وسر الويب هوك ورابط API. دول لمدير الموقع بس.
+مدير المتجر يقدر يستخدم طريقة الدفع ويغير باقي الاعدادات. لكن مش هيشوف ولا هيغير المفتاح ومعرف التطبيق وسر الويب هوك والتحرير الفوري ورابط API. لا من صفحة الاعدادات ولا من REST API بتاع WooCommerce. دول لمدير الموقع بس.
 
 **يعني ايه تحويل السعر**
 
